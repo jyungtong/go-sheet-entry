@@ -157,7 +157,7 @@ func initBot(db *sql.DB) (*tele.Bot, error) {
 
 		missingMsg := strings.Join(missing, ", ")
 
-		return c.Send(fmt.Sprintf("%s not connected. Use /auth and /use_sheets", missingMsg))
+		return c.Send(fmt.Sprintf("%s not connected. Use /auth and /use_sheet", missingMsg))
 	})
 
 	b.Handle("/use_sheet", func(c tele.Context) error {
