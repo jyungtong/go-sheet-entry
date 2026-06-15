@@ -1,8 +1,9 @@
-name: build and publish
+name: Release
 
 on:
   push:
-    branches: [main]
+    tags:
+      - "v*"
 
 jobs:
   build:
@@ -18,12 +19,29 @@ jobs:
         run: |
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
             go build -trimpath -ldflags="-s -w" \
-            -o go-sheet-entry-linux-arm64 .
+            -o go-sheet-entry-${{ github.ref_name }}-linux-arm64 .
 
       - uses: actions/upload-artifact@v4
         with:
           name: binary
-          path: go-sheet-entry-linux-arm64
+          path: go-sheet-entry-${{ github.ref_name }}-linux-arm64
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: go-sheet-entry-${{ github.ref_name }}-linux-arm64
 
   docker:
     needs: build
@@ -38,8 +56,10 @@ jobs:
         with:
           name: binary
 
-      - name: Make binary executable
-        run: chmod +x go-sheet-entry-linux-arm64
+      - name: Prepare binary
+        run: |
+          mv go-sheet-entry-${{ github.ref_name }}-linux-arm64 go-sheet-entry-linux-arm64
+          chmod +x go-sheet-entry-linux-arm64
 
       - uses: docker/setup-buildx-action@v3
 
@@ -54,4 +74,6 @@ jobs:
           context: .
           platforms: linux/arm64
           push: true
-          tags: ghcr.io/jyungtong/go-sheet-entry:latest
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/go-sheet-entry:${{ github.ref_name }}
+            ghcr.io/${{ github.repository_owner }}/go-sheet-entry:latest
