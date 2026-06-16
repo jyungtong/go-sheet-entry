@@ -271,7 +271,7 @@ func initBot(db *sql.DB) (*tele.Bot, error) {
 			ValueInputOption("USER_ENTERED").
 			Do()
 		if err != nil {
-			fmt.Println("failed to insert row")
+			log.Println("failed to insert row:", err)
 			return c.Send("failed to insert row")
 		}
 
