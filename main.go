@@ -11,6 +11,7 @@ import (
 
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -145,7 +146,10 @@ func getMessageRow(db *sql.DB, chatID int64, messageID int) (messageRow, error) 
 	return row, nil
 }
 
-var errRowNotSaved = errors.New("sheet written but message row not saved")
+var (
+	errRowNotSaved = errors.New("sheet written but message row not saved")
+	errRowChanged  = errors.New("sheet row was moved or changed")
+)
 
 // sheetTimeout stops a stuck Google call from blocking the bot, which handles
 // one message at a time.
@@ -206,6 +210,58 @@ func insertRow(ctx context.Context, db *sql.DB, svc *sheets.Service, spreadsheet
 
 	row := messageRow{SpreadsheetID: spreadsheetID, Range: res.Updates.UpdatedRange}
 	return rememberRow(db, chatID, messageID, row, res.Updates.UpdatedData, len(values))
+}
+
+// rowStart turns "Sheet1!A5:D5" into its first cell, "Sheet1!A5", and
+// "Sheet1!A5:5", which means from that cell to the end of the row.
+func rowStart(rowRange string) (start, toEnd string) {
+	i := strings.LastIndex(rowRange, "!") + 1 // sheet names may contain "!" or ":"
+	cell, _, _ := strings.Cut(rowRange[i:], ":")
+	rowNumber := strings.TrimLeft(cell, "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	start = rowRange[:i] + cell
+	return start, start + ":" + rowNumber
+}
+
+// updateRow overwrites the row a message created, but only if the row still
+// holds what the bot last wrote there.
+func updateRow(ctx context.Context, db *sql.DB, svc *sheets.Service, chatID int64, messageID int, entry []interface{}) error {
+	row, err := getMessageRow(db, chatID, messageID)
+	if err != nil {
+		return err
+	}
+
+	start, toEnd := rowStart(row.Range)
+	res, err := svc.Spreadsheets.Values.
+		Get(row.SpreadsheetID, toEnd).
+		ValueRenderOption("FORMULA").
+		Context(ctx).
+		Do()
+	if err != nil {
+		return err
+	}
+	var current []interface{}
+	if len(res.Values) > 0 {
+		current = res.Values[0]
+	}
+
+	values := append([]interface{}{nil}, entry...) // nil leaves the date cell alone
+	width := max(len(values), len(row.Values))
+	// The padding also makes sure that any extra cells we need are empty.
+	if !reflect.DeepEqual(padRow(current, width)[:width], padRow(row.Values, width)) {
+		return errRowChanged
+	}
+
+	updated, err := svc.Spreadsheets.Values.
+		Update(row.SpreadsheetID, start, &sheets.ValueRange{Values: [][]interface{}{padRow(values, width)}}).
+		ValueInputOption("USER_ENTERED").
+		IncludeValuesInResponse(true).
+		ResponseValueRenderOption("FORMULA").
+		Context(ctx).
+		Do()
+	if err != nil {
+		return err
+	}
+	return rememberRow(db, chatID, messageID, row, updated.UpdatedData, width)
 }
 
 func initBot(db *sql.DB) (*tele.Bot, error) {

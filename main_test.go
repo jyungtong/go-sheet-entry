@@ -160,3 +160,118 @@ func TestInsertRowNotSaved(t *testing.T) {
 		t.Fatalf("got %v with %d writes, want errRowNotSaved with 1", err, fake.writes)
 	}
 }
+
+func TestRowStart(t *testing.T) {
+	for in, want := range map[string][2]string{
+		"Sheet1!A5:D5":           {"Sheet1!A5", "Sheet1!A5:5"},
+		"Sheet1!B5:E5":           {"Sheet1!B5", "Sheet1!B5:5"},
+		"'My: sheet!'!AB12:AD12": {"'My: sheet!'!AB12", "'My: sheet!'!AB12:12"},
+	} {
+		start, toEnd := rowStart(in)
+		if start != want[0] || toEnd != want[1] {
+			t.Errorf("rowStart(%q) = %q, %q", in, start, toEnd)
+		}
+	}
+}
+
+const testDate = "2026-12-01" // not today, so a changed date is noticed
+
+// seed puts a row in sheet-a and saves it as message 2 in chat 1.
+func seed(t *testing.T, db *sql.DB, fake *fakeSheets, cells ...interface{}) {
+	t.Helper()
+	row := append([]interface{}{testDate}, cells...)
+	fake.rows["sheet-a"] = row
+	if err := saveMessageRow(db, 1, 2, messageRow{"sheet-a", "Sheet1!A5:D5", row}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdateRow(t *testing.T) {
+	db := newTestDB(t)
+	fake, svc := newFakeSheets(t)
+	seed(t, db, fake, "mcd", 10.0, "foot")
+	other := []interface{}{testDate, "kfc", 5.0, "food"}
+	fake.rows["sheet-b"] = other
+
+	// Edits run one after another on the same message.
+	for _, step := range []struct {
+		text string
+		want []interface{}
+	}{
+		{"mcd, 10, food", []interface{}{testDate, "mcd", 10.0, "food"}},
+		{"mcd, 12", []interface{}{testDate, "mcd", 12.0, ""}},
+		{"mcd, 12, food, lunch", []interface{}{testDate, "mcd", 12.0, "food", "lunch"}},
+	} {
+		if err := updateRow(t.Context(), db, svc, 1, 2, parseEntry(step.text)); err != nil {
+			t.Fatalf("%q: %v", step.text, err)
+		}
+		if !reflect.DeepEqual(fake.rows["sheet-a"], step.want) {
+			t.Fatalf("%q: row %v, want %v", step.text, fake.rows["sheet-a"], step.want)
+		}
+	}
+	if !reflect.DeepEqual(fake.rows["sheet-b"], other) {
+		t.Fatal("another spreadsheet changed")
+	}
+}
+
+func TestUpdateRowTrailingEmpty(t *testing.T) {
+	db := newTestDB(t)
+	fake, svc := newFakeSheets(t)
+	seed(t, db, fake, "mcd", 10.0, "")
+	if err := updateRow(t.Context(), db, svc, 1, 2, parseEntry("mcd, 10, food")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdateRowRefused(t *testing.T) {
+	for name, row := range map[string][]interface{}{
+		"value changed":      {testDate, "kfc", 10.0, "foot"},
+		"row gone":           nil,
+		"extra cell is used": {testDate, "mcd", 10.0, "foot", "my note"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newTestDB(t)
+			fake, svc := newFakeSheets(t)
+			seed(t, db, fake, "mcd", 10.0, "foot")
+			fake.rows["sheet-a"] = row
+			err := updateRow(t.Context(), db, svc, 1, 2, parseEntry("mcd, 10, food, lunch"))
+			if !errors.Is(err, errRowChanged) || fake.writes != 0 {
+				t.Fatalf("got %v with %d writes, want errRowChanged with 0", err, fake.writes)
+			}
+		})
+	}
+}
+
+func TestUpdateRowUnknownMessage(t *testing.T) {
+	fake, svc := newFakeSheets(t)
+	err := updateRow(t.Context(), newTestDB(t), svc, 1, 99, parseEntry("mcd, 10, food"))
+	if !errors.Is(err, sql.ErrNoRows) || fake.writes != 0 {
+		t.Fatalf("got %v with %d writes, want sql.ErrNoRows with 0", err, fake.writes)
+	}
+}
+
+func TestUpdateRowWriteFails(t *testing.T) {
+	db := newTestDB(t)
+	fake, svc := newFakeSheets(t)
+	seed(t, db, fake, "mcd", 10.0, "foot")
+	fake.failWrites = true
+	if err := updateRow(t.Context(), db, svc, 1, 2, parseEntry("mcd, 10, food")); err == nil {
+		t.Fatal("want an error")
+	}
+	fake.failWrites = false
+	if err := updateRow(t.Context(), db, svc, 1, 2, parseEntry("mcd, 10, food")); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+}
+
+func TestUpdateRowUsesFormulaText(t *testing.T) {
+	db := newTestDB(t)
+	fake, svc := newFakeSheets(t)
+	seed(t, db, fake, "mcd", "=5+5", "foot")
+	if err := updateRow(t.Context(), db, svc, 1, 2, parseEntry("mcd, =5+5, food")); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fake.renders, []string{"FORMULA", "FORMULA"}) { // read, then write
+		t.Fatalf("render options %v", fake.renders)
+	}
+}
