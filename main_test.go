@@ -275,3 +275,28 @@ func TestUpdateRowUsesFormulaText(t *testing.T) {
 		t.Fatalf("render options %v", fake.renders)
 	}
 }
+
+func TestIsEntry(t *testing.T) {
+	for text, want := range map[string]bool{"": false, "/status": false, "mcd, 10, food": true} {
+		if isEntry(text) != want {
+			t.Errorf("isEntry(%q) = %v", text, !want)
+		}
+	}
+}
+
+func TestEditReply(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, "Row updated!"},
+		{sql.ErrNoRows, "Can't find the row for this message"},
+		{errRowChanged, "Row was moved or changed, please edit the sheet directly"},
+		{fmt.Errorf("wrapped: %w", errRowNotSaved), "Row updated, but further edits to this message won't work"},
+		{errors.New("boom"), "failed to update row"},
+	} {
+		if got := editReply(tc.err); got != tc.want {
+			t.Errorf("editReply(%v) = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}

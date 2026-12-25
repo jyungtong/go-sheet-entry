@@ -264,10 +264,32 @@ func updateRow(ctx context.Context, db *sql.DB, svc *sheets.Service, chatID int6
 	return rememberRow(db, chatID, messageID, row, updated.UpdatedData, width)
 }
 
+// isEntry reports whether an edited message should update a row.
+func isEntry(text string) bool {
+	return text != "" && !strings.HasPrefix(text, "/")
+}
+
+func editReply(err error) string {
+	switch {
+	case err == nil:
+		return "Row updated!"
+	case errors.Is(err, sql.ErrNoRows):
+		return "Can't find the row for this message"
+	case errors.Is(err, errRowChanged):
+		return "Row was moved or changed, please edit the sheet directly"
+	case errors.Is(err, errRowNotSaved):
+		return "Row updated, but further edits to this message won't work"
+	default:
+		return "failed to update row"
+	}
+}
+
 func initBot(db *sql.DB) (*tele.Bot, error) {
 	pref := tele.Settings{
 		Token:  TG_TOKEN,
 		Poller: &tele.LongPoller{Timeout: 10 * time.Second},
+		// Handle updates in order, so an edit never runs before its insert.
+		Synchronous: true,
 	}
 
 	b, err := tele.NewBot(pref)
@@ -423,6 +445,37 @@ func initBot(db *sql.DB) (*tele.Bot, error) {
 		}
 
 		return c.Send("Row inserted!")
+	})
+
+	b.Handle(tele.OnEdited, func(c tele.Context) error {
+		msg := c.Message()
+		if !isEntry(msg.Text) {
+			return nil
+		}
+
+		refreshToken, _, _, err := getUserGSheet(db, c.Sender().ID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			log.Println("getUserGSheet error:", err)
+			return c.Send("failed to update row")
+		}
+		if refreshToken == "" {
+			return c.Send("not authenticated")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), sheetTimeout)
+		defer cancel()
+
+		sheetService, err := newSheetService(ctx, refreshToken)
+		if err != nil {
+			log.Println("error initializing sheet service:", err)
+			return c.Send("failed to update row")
+		}
+
+		err = updateRow(ctx, db, sheetService, msg.Chat.ID, msg.ID, parseEntry(msg.Text))
+		if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, errRowChanged) {
+			log.Println("failed to update row:", err)
+		}
+		return c.Send(editReply(err))
 	})
 
 	return b, nil
