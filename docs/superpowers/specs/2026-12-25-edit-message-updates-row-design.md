@@ -1,7 +1,7 @@
 # Edit a Telegram message to update its sheet row
 
 Date: 2026-12-25
-Status: waiting for review
+Status: approved
 
 ## Goal
 
@@ -84,7 +84,8 @@ replies `Row inserted, but editing this message won't update it`.
    If either check fails, stop.
 4. Write from the start cell. The date is sent as `null`, which tells Google to
    leave that cell alone. Leftover cells are sent as `""`, which clears them.
-5. Save the new range and values, so the message can be edited again.
+5. Save the new values, so the message can be edited again. The start cell never
+   changes, so `row_range` stays as it was.
 
 If step 5 fails, the bot logs the error and replies
 `Row updated, but further edits to this message won't work`.
