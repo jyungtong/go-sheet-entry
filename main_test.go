@@ -54,6 +54,7 @@ type fakeSheets struct {
 	writes     int
 	failWrites bool
 	renders    []string // render option of each request
+	requests   []string // method, spreadsheet, range and input option
 }
 
 func newFakeSheets(t *testing.T) (*fakeSheets, *sheets.Service) {
@@ -75,6 +76,8 @@ func (f *fakeSheets) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id, cellRange, _ := strings.Cut(path, "/values/")
 	query := r.URL.Query()
 	w.Header().Set("Content-Type", "application/json")
+	f.requests = append(f.requests, strings.TrimSpace(
+		fmt.Sprintf("%s %s %s %s", r.Method, id, cellRange, query.Get("valueInputOption"))))
 
 	if r.Method == http.MethodGet {
 		f.renders = append(f.renders, query.Get("valueRenderOption"))
@@ -145,6 +148,10 @@ func TestInsertRow(t *testing.T) {
 	if !reflect.DeepEqual(fake.rows["sheet-a"], want) {
 		t.Fatalf("sheet row %v, want %v", fake.rows["sheet-a"], want)
 	}
+	wantRequests := []string{"POST sheet-a Sheet1!A:D:append USER_ENTERED"}
+	if !reflect.DeepEqual(fake.requests, wantRequests) {
+		t.Fatalf("requests %q, want %q", fake.requests, wantRequests)
+	}
 	got, err := getMessageRow(db, 1, 2)
 	if err != nil || !reflect.DeepEqual(got, messageRow{"sheet-a", "Sheet1!A5:D5", want}) {
 		t.Fatalf("saved %v, %v", got, err)
@@ -190,8 +197,6 @@ func TestUpdateRow(t *testing.T) {
 	db := newTestDB(t)
 	fake, svc := newFakeSheets(t)
 	seed(t, db, fake, "mcd", 10.0, "foot")
-	other := []interface{}{testDate, "kfc", 5.0, "food"}
-	fake.rows["sheet-b"] = other
 
 	// Edits run one after another on the same message.
 	for _, step := range []struct {
@@ -202,15 +207,17 @@ func TestUpdateRow(t *testing.T) {
 		{"mcd, 12", []interface{}{testDate, "mcd", 12.0, ""}},
 		{"mcd, 12, food, lunch", []interface{}{testDate, "mcd", 12.0, "food", "lunch"}},
 	} {
+		fake.requests = nil
 		if err := updateRow(t.Context(), db, svc, 1, 2, parseEntry(step.text)); err != nil {
 			t.Fatalf("%q: %v", step.text, err)
+		}
+		wantRequests := []string{"GET sheet-a Sheet1!A5:5", "PUT sheet-a Sheet1!A5 USER_ENTERED"}
+		if !reflect.DeepEqual(fake.requests, wantRequests) {
+			t.Fatalf("%q: requests %q, want %q", step.text, fake.requests, wantRequests)
 		}
 		if !reflect.DeepEqual(fake.rows["sheet-a"], step.want) {
 			t.Fatalf("%q: row %v, want %v", step.text, fake.rows["sheet-a"], step.want)
 		}
-	}
-	if !reflect.DeepEqual(fake.rows["sheet-b"], other) {
-		t.Fatal("another spreadsheet changed")
 	}
 }
 
@@ -298,5 +305,17 @@ func TestEditReply(t *testing.T) {
 		if got := editReply(tc.err); got != tc.want {
 			t.Errorf("editReply(%v) = %q, want %q", tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestGetUserGSheetWithoutSheet(t *testing.T) {
+	db := newTestDB(t)
+	// This is what /token saves before /use_sheet is run.
+	if _, err := db.Exec(`INSERT INTO user_gsheet(user_id, refresh_token) VALUES (1, 'token')`); err != nil {
+		t.Fatal(err)
+	}
+	token, sheetURL, sheetName, err := getUserGSheet(db, 1)
+	if err != nil || token != "token" || sheetURL != "" || sheetName != "" {
+		t.Fatalf("got %q, %q, %q, %v", token, sheetURL, sheetName, err)
 	}
 }

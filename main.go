@@ -90,7 +90,7 @@ func initDB() *sql.DB {
 
 func getUserGSheet(db *sql.DB, userID int64) (refreshToken string, gsheetUrl string, gsheetName string, err error) {
 	row := db.QueryRow(`
-		SELECT refresh_token, google_sheet_url, google_sheet_name
+		SELECT refresh_token, COALESCE(google_sheet_url, ''), COALESCE(google_sheet_name, '')
 		FROM user_gsheet
 		WHERE user_id = ?
 		`, userID)
@@ -382,7 +382,10 @@ func initBot(db *sql.DB) (*tele.Bot, error) {
 		q := u.Query()
 		code := q.Get("code")
 
-		token, err := oauthConfig.Exchange(context.Background(), code)
+		ctx, cancel := context.WithTimeout(context.Background(), sheetTimeout)
+		defer cancel()
+
+		token, err := oauthConfig.Exchange(ctx, code)
 		if err != nil {
 			log.Println("error oauth exchange:", err)
 			return c.Send("oauth exchange error")
