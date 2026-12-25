@@ -2,10 +2,20 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
+
+	"google.golang.org/api/option"
+	sheets "google.golang.org/api/sheets/v4"
 )
 
 func newTestDB(t *testing.T) *sql.DB {
@@ -34,5 +44,119 @@ func TestMessageRowStorage(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %v, %v, want %v", got, err, want)
 		}
+	}
+}
+
+// fakeSheets is a small Google Sheets server. Each spreadsheet has one row,
+// which starts at Sheet1!A5.
+type fakeSheets struct {
+	rows       map[string][]interface{}
+	writes     int
+	failWrites bool
+	renders    []string // render option of each request
+}
+
+func newFakeSheets(t *testing.T) (*fakeSheets, *sheets.Service) {
+	t.Helper()
+	fake := &fakeSheets{rows: map[string][]interface{}{}}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+
+	svc, err := sheets.NewService(t.Context(),
+		option.WithEndpoint(srv.URL+"/"), option.WithHTTPClient(srv.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fake, svc
+}
+
+func (f *fakeSheets) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/v4/spreadsheets/")
+	id, cellRange, _ := strings.Cut(path, "/values/")
+	query := r.URL.Query()
+	w.Header().Set("Content-Type", "application/json")
+
+	if r.Method == http.MethodGet {
+		f.renders = append(f.renders, query.Get("valueRenderOption"))
+		row := f.rows[id]
+		for len(row) > 0 && row[len(row)-1] == "" { // Google drops empty cells at the end
+			row = row[:len(row)-1]
+		}
+		res := map[string]interface{}{"range": cellRange}
+		if len(row) > 0 {
+			res["values"] = [][]interface{}{row}
+		}
+		json.NewEncoder(w).Encode(res)
+		return
+	}
+
+	f.renders = append(f.renders, query.Get("responseValueRenderOption"))
+	f.writes++
+	if f.failWrites {
+		http.Error(w, `{"error":{"code":403,"message":"denied"}}`, http.StatusForbidden)
+		return
+	}
+	var body struct{ Values [][]interface{} }
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Values) != 1 {
+		http.Error(w, "bad body", http.StatusBadRequest)
+		return
+	}
+
+	isAppend := strings.HasSuffix(cellRange, ":append")
+	var row []interface{}
+	if !isAppend {
+		row = append(row, f.rows[id]...)
+	}
+	for i, v := range body.Values[0] {
+		if i >= len(row) {
+			row = append(row, "")
+		}
+		if v == nil { // null leaves the cell alone
+			continue
+		}
+		if s, ok := v.(string); ok { // USER_ENTERED turns "10" into a number
+			if n, err := strconv.ParseFloat(s, 64); err == nil {
+				v = n
+			}
+		}
+		row[i] = v
+	}
+	f.rows[id] = row
+
+	updates := map[string]interface{}{
+		"updatedRange": fmt.Sprintf("Sheet1!A5:%c5", 'A'+len(row)-1),
+		"updatedData":  map[string]interface{}{"values": [][]interface{}{row}},
+	}
+	if isAppend {
+		json.NewEncoder(w).Encode(map[string]interface{}{"updates": updates})
+		return
+	}
+	json.NewEncoder(w).Encode(updates)
+}
+
+func TestInsertRow(t *testing.T) {
+	db := newTestDB(t)
+	fake, svc := newFakeSheets(t)
+	err := insertRow(t.Context(), db, svc, "sheet-a", "Sheet1!A:D", 1, 2, parseEntry("mcd, 10, foot"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []interface{}{time.Now().Format(time.DateOnly), "mcd", 10.0, "foot"}
+	if !reflect.DeepEqual(fake.rows["sheet-a"], want) {
+		t.Fatalf("sheet row %v, want %v", fake.rows["sheet-a"], want)
+	}
+	got, err := getMessageRow(db, 1, 2)
+	if err != nil || !reflect.DeepEqual(got, messageRow{"sheet-a", "Sheet1!A5:D5", want}) {
+		t.Fatalf("saved %v, %v", got, err)
+	}
+}
+
+func TestInsertRowNotSaved(t *testing.T) {
+	db := newTestDB(t)
+	fake, svc := newFakeSheets(t)
+	db.Close()
+	err := insertRow(t.Context(), db, svc, "sheet-a", "Sheet1!A:D", 1, 2, parseEntry("mcd, 10, foot"))
+	if !errors.Is(err, errRowNotSaved) || fake.writes != 1 {
+		t.Fatalf("got %v with %d writes, want errRowNotSaved with 1", err, fake.writes)
 	}
 }

@@ -145,6 +145,69 @@ func getMessageRow(db *sql.DB, chatID int64, messageID int) (messageRow, error) 
 	return row, nil
 }
 
+var errRowNotSaved = errors.New("sheet written but message row not saved")
+
+// sheetTimeout stops a stuck Google call from blocking the bot, which handles
+// one message at a time.
+const sheetTimeout = 30 * time.Second
+
+func newSheetService(ctx context.Context, refreshToken string) (*sheets.Service, error) {
+	token := &oauth2.Token{RefreshToken: refreshToken}
+	return sheets.NewService(ctx, option.WithTokenSource(oauthConfig.TokenSource(ctx, token)))
+}
+
+func parseEntry(text string) []interface{} {
+	var entry []interface{}
+	for _, v := range strings.Split(text, ",") {
+		entry = append(entry, strings.TrimSpace(v))
+	}
+	return entry
+}
+
+// padRow returns a copy of row with empty cells added up to width.
+func padRow(row []interface{}, width int) []interface{} {
+	padded := append([]interface{}{}, row...)
+	for len(padded) < width {
+		padded = append(padded, "")
+	}
+	return padded
+}
+
+// rememberRow saves the values Google returned after a write, so a later edit
+// can check that the row is still the same.
+func rememberRow(db *sql.DB, chatID int64, messageID int, row messageRow, written *sheets.ValueRange, width int) error {
+	if written == nil || len(written.Values) == 0 {
+		return fmt.Errorf("%w: no values in response", errRowNotSaved)
+	}
+
+	row.Values = padRow(written.Values[0], width)
+	if err := saveMessageRow(db, chatID, messageID, row); err != nil {
+		return fmt.Errorf("%w: %v", errRowNotSaved, err)
+	}
+	return nil
+}
+
+func insertRow(ctx context.Context, db *sql.DB, svc *sheets.Service, spreadsheetID, sheetRange string, chatID int64, messageID int, entry []interface{}) error {
+	values := append([]interface{}{time.Now().Format(time.DateOnly)}, entry...)
+
+	res, err := svc.Spreadsheets.Values.
+		Append(spreadsheetID, sheetRange, &sheets.ValueRange{Values: [][]interface{}{values}}).
+		ValueInputOption("USER_ENTERED").
+		IncludeValuesInResponse(true).
+		ResponseValueRenderOption("FORMULA").
+		Context(ctx).
+		Do()
+	if err != nil {
+		return err
+	}
+	if res.Updates == nil {
+		return fmt.Errorf("%w: no updates in response", errRowNotSaved)
+	}
+
+	row := messageRow{SpreadsheetID: spreadsheetID, Range: res.Updates.UpdatedRange}
+	return rememberRow(db, chatID, messageID, row, res.Updates.UpdatedData, len(values))
+}
+
 func initBot(db *sql.DB) (*tele.Bot, error) {
 	pref := tele.Settings{
 		Token:  TG_TOKEN,
@@ -265,15 +328,9 @@ func initBot(db *sql.DB) (*tele.Bot, error) {
 
 	b.Handle(tele.OnText, func(c tele.Context) error {
 		userID := c.Sender().ID
-		userText := c.Text()
-		splittedText := strings.Split(userText, ",")
 
-		var trimmedInput []string
-		for _, v := range splittedText {
-			trimmedInput = append(trimmedInput, strings.TrimSpace(v))
-		}
-
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), sheetTimeout)
+		defer cancel()
 
 		refreshToken, gsheetUrl, gsheetName, err := getUserGSheet(db, userID)
 		if err != nil {
@@ -284,24 +341,10 @@ func initBot(db *sql.DB) (*tele.Bot, error) {
 			return c.Send("not authenticated")
 		}
 
-		userToken := &oauth2.Token{RefreshToken: refreshToken}
-		sheetService, err := sheets.NewService(ctx, option.WithTokenSource(oauthConfig.TokenSource(ctx, userToken)))
+		sheetService, err := newSheetService(ctx, refreshToken)
 		if err != nil {
 			fmt.Println("error initializing sheet service")
 			return c.Send("internal server error")
-		}
-
-		valueRange := &sheets.ValueRange{
-			Values: [][]interface{}{
-				func() []interface{} {
-					row := make([]interface{}, len(trimmedInput)+1)
-					row[0] = time.Now().Format(time.DateOnly)
-					for i, v := range trimmedInput {
-						row[i+1] = v
-					}
-					return row
-				}(),
-			},
 		}
 
 		re := regexp.MustCompile(`/spreadsheets/d/([a-zA-Z0-9-_]+)`)
@@ -312,9 +355,12 @@ func initBot(db *sql.DB) (*tele.Bot, error) {
 		}
 		spreadSheetId := matches[1]
 
-		_, err = sheetService.Spreadsheets.Values.Append(spreadSheetId, fmt.Sprintf("%s", gsheetName), valueRange).
-			ValueInputOption("USER_ENTERED").
-			Do()
+		msg := c.Message()
+		err = insertRow(ctx, db, sheetService, spreadSheetId, gsheetName, msg.Chat.ID, msg.ID, parseEntry(msg.Text))
+		if errors.Is(err, errRowNotSaved) {
+			log.Println("failed to save message row:", err)
+			return c.Send("Row inserted, but editing this message won't update it")
+		}
 		if err != nil {
 			log.Println("failed to insert row:", err)
 			return c.Send("failed to insert row")
