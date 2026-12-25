@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -98,6 +99,50 @@ func getUserGSheet(db *sql.DB, userID int64) (refreshToken string, gsheetUrl str
 	}
 
 	return refreshToken, gsheetUrl, gsheetName, nil
+}
+
+// messageRow links a Telegram message to the sheet row it created.
+type messageRow struct {
+	SpreadsheetID string
+	Range         string        // as returned by Google, eg: Sheet1!A5:D5
+	Values        []interface{} // what the bot last wrote, including the date
+}
+
+func saveMessageRow(db *sql.DB, chatID int64, messageID int, row messageRow) error {
+	values, err := json.Marshal(row.Values)
+	if err != nil {
+		return err
+	}
+
+	_, err = db.Exec(`
+		INSERT INTO message_row(chat_id, message_id, spreadsheet_id, row_range, row_values)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(chat_id, message_id) DO UPDATE SET
+			spreadsheet_id = excluded.spreadsheet_id,
+			row_range = excluded.row_range,
+			row_values = excluded.row_values
+	`, chatID, messageID, row.SpreadsheetID, row.Range, string(values))
+	return err
+}
+
+func getMessageRow(db *sql.DB, chatID int64, messageID int) (messageRow, error) {
+	var (
+		row    messageRow
+		values string
+	)
+	err := db.QueryRow(`
+		SELECT spreadsheet_id, row_range, row_values
+		FROM message_row
+		WHERE chat_id = ? AND message_id = ?
+	`, chatID, messageID).Scan(&row.SpreadsheetID, &row.Range, &values)
+	if err != nil {
+		return messageRow{}, err
+	}
+
+	if err := json.Unmarshal([]byte(values), &row.Values); err != nil {
+		return messageRow{}, err
+	}
+	return row, nil
 }
 
 func initBot(db *sql.DB) (*tele.Bot, error) {
