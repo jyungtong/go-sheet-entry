@@ -131,6 +131,9 @@ One manual check with a real bot and sheet confirms the real Google behaviour.
   bot can't tell them apart and updates that one.
 - A manual change made between the check and the write can be overwritten.
 - Messages sent before this feature can't be edited through the bot.
+- If Google saves an edit but its reply times out, the bot says
+  `failed to update row` although the sheet changed. Later edits to that message
+  are then refused as moved or changed.
 
 ## Out of scope
 
